@@ -10,6 +10,7 @@ import {
 	type Redactor,
 } from "../smart-deploy/diagnostics/redact";
 import type { McpApiPath } from "./api-paths";
+import { resolveGithubConnection } from "./source-tools";
 import type { McpPrincipal } from "./token";
 import {
 	ID,
@@ -532,7 +533,7 @@ export const registerPlatformTools = ({
 		{
 			title: "Set application source",
 			description:
-				"Sets where an application is built from: a Git URL, a Docker image, or a GitHub repository connected to Dokploy.",
+				"Sets where an application is built from: a Git URL, a Docker image, or a GitHub repository connected to Dokploy (githubId from dokploy_list_git_providers, optional with a single GitHub connection).",
 			input: z.object({
 				applicationId: ID,
 				source: z.discriminatedUnion("type", [
@@ -554,7 +555,8 @@ export const registerPlatformTools = ({
 					}),
 					z.object({
 						type: z.literal("github"),
-						githubId: ID,
+						// Left out: the only GitHub connection, or the one that sees the repository.
+						githubId: ID.optional(),
 						owner: z.string().min(1).max(200),
 						repository: z.string().min(1).max(200),
 						branch: z.string().min(1).max(200),
@@ -591,7 +593,12 @@ export const registerPlatformTools = ({
 			} else {
 				await api("application.saveGithubProvider", {
 					applicationId,
-					githubId: source.githubId,
+					githubId: await resolveGithubConnection(
+						api,
+						source.owner,
+						source.repository,
+						source.githubId,
+					),
 					owner: source.owner,
 					repository: source.repository,
 					branch: source.branch,

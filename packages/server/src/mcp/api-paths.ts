@@ -113,6 +113,14 @@ export const MCP_API_PATHS = [
 	"smartDeploy.deployCommit",
 	"smartDeploy.deployComposeCommit",
 	"smartDeploy.redeployComposeVersion",
+	"gitProvider.getAll",
+	"github.githubProviders",
+	"github.getGithubRepositories",
+	"github.getGithubBranches",
+	"mounts.listByServiceId",
+	"mounts.one",
+	"mounts.create",
+	"mounts.remove",
 ] as const;
 
 export type McpApiPath = (typeof MCP_API_PATHS)[number];

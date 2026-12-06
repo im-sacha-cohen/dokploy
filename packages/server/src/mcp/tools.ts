@@ -51,6 +51,7 @@ import { requireConfirmation, verifyConfirmationState } from "./confirm";
 import { registerMonitoringTools } from "./monitoring-tools";
 import { registerPlatformTools } from "./platform-tools";
 import { mutationLimiter } from "./rate-limit";
+import { registerSourceTools } from "./source-tools";
 import type { McpPrincipal } from "./token";
 import {
 	ID,
@@ -260,6 +261,7 @@ export const createDokployMcpServer = (
 
 	registerPlatformTools({ tool, principal, deps, redact });
 	registerMonitoringTools({ tool, principal, deps, redact });
+	registerSourceTools({ tool, principal, deps });
 
 	const listAccessibleProjects = async () => {
 		const memberRecord = await findMemberByUserId(

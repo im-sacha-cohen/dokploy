@@ -36,6 +36,7 @@ const deleteComposeSchema = z.object({
 		message: "Compose name is required",
 	}),
 	deleteVolumes: z.boolean(),
+	deleteRecords: z.boolean(),
 });
 
 type DeleteCompose = z.infer<typeof deleteComposeSchema>;
@@ -81,11 +82,22 @@ export const DeleteService = ({ id, type }: Props) => {
 	const { mutateAsync, isPending } = mutationMap[type]
 		? mutationMap[type]()
 		: api.mongo.remove.useMutation();
+	// Applications and compose stacks can have DNS records and tunnel routes
+	// that Dokploy created for their domains.
+	const withDomains = type === "application" || type === "compose";
+	const { data: records = [] } = api.domainDns.serviceRecords.useQuery(
+		{ serviceType: type as "application" | "compose", serviceId: id },
+		{ enabled: isOpen && withDomains && !!id },
+	);
+	const deletableRecords = records.filter((r) => r.deletable);
+	const deleteWithRecords = api.domainDns.deleteService.useMutation();
+
 	const { push } = useRouter();
 	const form = useForm<DeleteCompose>({
 		defaultValues: {
 			projectName: "",
 			deleteVolumes: false,
+			deleteRecords: true,
 		},
 		resolver: zodResolver(deleteComposeSchema),
 	});
@@ -93,7 +105,35 @@ export const DeleteService = ({ id, type }: Props) => {
 	const onSubmit = async (formData: DeleteCompose) => {
 		const expectedName = `${data?.name}/${data?.appName}`;
 		if (formData.projectName === expectedName) {
-			const { deleteVolumes } = formData;
+			const { deleteVolumes, deleteRecords } = formData;
+			if (withDomains && records.length > 0) {
+				await deleteWithRecords
+					.mutateAsync({
+						serviceType: type as "application" | "compose",
+						serviceId: id,
+						deleteRecords: deleteRecords && deletableRecords.length > 0,
+						deleteVolumes,
+					})
+					.then((result) => {
+						push(
+							`/dashboard/project/${data?.environment?.projectId}/environment/${data?.environmentId}`,
+						);
+						const kept = result.records.filter((r) => !r.removed);
+						toast.success(
+							result.records.length > 0
+								? `Service deleted, with ${result.records.length - kept.length} of its DNS records and tunnel routes`
+								: "Service deleted successfully",
+						);
+						for (const record of kept) {
+							toast.warning(`${record.name} was kept: ${record.reason}`);
+						}
+						setIsOpen(false);
+					})
+					.catch((error: Error) => {
+						toast.error(error.message || "Error deleting the service");
+					});
+				return;
+			}
 			await mutateAsync({
 				mongoId: id || "",
 				postgresId: id || "",
@@ -215,6 +255,42 @@ export const DeleteService = ({ id, type }: Props) => {
 									)}
 								/>
 							)}
+							{withDomains && records.length > 0 && (
+								<FormField
+									control={form.control}
+									name="deleteRecords"
+									render={({ field }) => (
+										<FormItem className="rounded-md border p-3">
+											<div className="flex items-center">
+												<FormControl>
+													<Checkbox
+														checked={field.value && deletableRecords.length > 0}
+														disabled={deletableRecords.length === 0}
+														onCheckedChange={field.onChange}
+													/>
+												</FormControl>
+												<FormLabel className="ml-2">
+													Also delete the DNS records and tunnel routes Dokploy
+													created for its domains
+												</FormLabel>
+											</div>
+											<ul className="ml-6 flex flex-col gap-1 text-sm text-muted-foreground">
+												{records.map((record) => (
+													<li key={record.domainId}>
+														<span className="font-mono">{record.name}</span>{" "}
+														{record.viaTunnel
+															? "(DNS record and Cloudflare Tunnel route)"
+															: "(DNS record)"}
+														{!record.deletable &&
+															` — kept: ${record.reason ?? "you cannot delete DNS records"}`}
+													</li>
+												))}
+											</ul>
+											<FormMessage />
+										</FormItem>
+									)}
+								/>
+							)}
 						</form>
 					</Form>
 				</div>
@@ -235,7 +311,7 @@ export const DeleteService = ({ id, type }: Props) => {
 					</Button>
 
 					<Button
-						isLoading={isPending}
+						isLoading={isPending || deleteWithRecords.isPending}
 						disabled={isDisabled}
 						form="hook-form-delete-compose"
 						type="submit"

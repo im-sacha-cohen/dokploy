@@ -89,6 +89,8 @@ export const MCP_API_PATHS = [
 	"domainDns.createDomain",
 	"domainDns.recordForDomain",
 	"domainDns.deleteDomain",
+	"domainDns.serviceRecords",
+	"domainDns.deleteService",
 	"dnsProvider.listZones",
 	"backup.one",
 	"backup.manualBackupPostgres",

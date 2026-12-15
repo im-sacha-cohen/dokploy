@@ -28,6 +28,7 @@ import Link from "next/link";
 import { type ReactElement, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import superjson from "superjson";
+import { ServiceRecordsChoice } from "@/components/dashboard/domains/service-records-choice";
 import { AddAiAssistant } from "@/components/dashboard/project/add-ai-assistant";
 import { AddApplication } from "@/components/dashboard/project/add-application";
 import { AddCompose } from "@/components/dashboard/project/add-compose";
@@ -436,6 +437,8 @@ const EnvironmentPage = (
 	const [isDropdownOpen, setIsDropdownOpen] = useState(false);
 	const [isBulkDeleteDialogOpen, setIsBulkDeleteDialogOpen] = useState(false);
 	const [deleteVolumes, setDeleteVolumes] = useState(false);
+	const [deleteRecords, setDeleteRecords] = useState(true);
+	const deleteWithRecords = api.domainDns.deleteService.useMutation();
 	const [selectedServerId, setSelectedServerId] = useState<string>("all");
 	const [serviceToDelete, setServiceToDelete] = useState<Services | null>(null);
 
@@ -712,7 +715,10 @@ const EnvironmentPage = (
 		setSelectedTargetEnvironment("");
 	};
 
-	const handleBulkDelete = async (deleteVolumes = false) => {
+	const handleBulkDelete = async (
+		deleteVolumes = false,
+		deleteRecords = false,
+	) => {
 		let success = 0;
 		setIsBulkActionLoading(true);
 		for (const serviceId of selectedServices) {
@@ -722,13 +728,11 @@ const EnvironmentPage = (
 
 				switch (service.type) {
 					case "application":
-						await applicationActions.delete.mutateAsync({
-							applicationId: serviceId,
-						});
-						break;
 					case "compose":
-						await composeActions.delete.mutateAsync({
-							composeId: serviceId,
+						await deleteWithRecords.mutateAsync({
+							serviceType: service.type,
+							serviceId,
+							deleteRecords,
 							deleteVolumes,
 						});
 						break;
@@ -941,11 +945,13 @@ const EnvironmentPage = (
 	const closeServiceDeleteDialog = () => {
 		setServiceToDelete(null);
 		setDeleteVolumes(false);
+		setDeleteRecords(true);
 	};
 
 	const handleServiceDelete = async (
 		service: Services,
 		deleteVolumes = false,
+		deleteRecords = false,
 	) => {
 		const actions = getServiceActions(service);
 		const idKey = getServiceIdKey(service);
@@ -953,9 +959,20 @@ const EnvironmentPage = (
 
 		toast.promise(
 			(async () => {
+				if (service.type === "application" || service.type === "compose") {
+					const result = await deleteWithRecords.mutateAsync({
+						serviceType: service.type,
+						serviceId: service.id,
+						deleteRecords,
+						deleteVolumes,
+					});
+					for (const record of result.records.filter((r) => !r.removed)) {
+						toast.warning(`${record.name} was kept: ${record.reason}`);
+					}
+					return;
+				}
 				await actions.delete.mutateAsync({
 					[idKey]: service.id,
-					...(service.type === "compose" ? { deleteVolumes } : {}),
 				} as any);
 			})(),
 			{
@@ -1416,6 +1433,33 @@ const EnvironmentPage = (
 																})}
 															</div>
 
+															{selectedServices.some((serviceId) => {
+																const type = filteredServices.find(
+																	(s) => s.id === serviceId,
+																)?.type;
+																return (
+																	type === "application" || type === "compose"
+																);
+															}) && (
+																<div className="flex items-center space-x-2">
+																	<Checkbox
+																		id="bulkDeleteRecords"
+																		checked={deleteRecords}
+																		onCheckedChange={(checked) =>
+																			setDeleteRecords(checked === true)
+																		}
+																	/>
+																	<label
+																		htmlFor="bulkDeleteRecords"
+																		className="text-sm font-medium"
+																	>
+																		Also delete the DNS records and tunnel
+																		routes Dokploy created for their domains
+																		(those still pointing to this server)
+																	</label>
+																</div>
+															)}
+
 															{/* Volume deletion option for compose services */}
 															{(() => {
 																const servicesWithVolumeSupport =
@@ -1473,9 +1517,13 @@ const EnvironmentPage = (
 															<Button
 																variant="destructive"
 																onClick={() => {
-																	handleBulkDelete(deleteVolumes);
+																	handleBulkDelete(
+																		deleteVolumes,
+																		deleteRecords,
+																	);
 																	setIsBulkDeleteDialogOpen(false);
 																	setDeleteVolumes(false); // Reset checkbox
+																	setDeleteRecords(true);
 																}}
 																disabled={isBulkActionLoading}
 															>
@@ -1846,6 +1894,15 @@ const EnvironmentPage = (
 							</label>
 						</div>
 					)}
+					{(serviceToDelete?.type === "application" ||
+						serviceToDelete?.type === "compose") && (
+						<ServiceRecordsChoice
+							serviceType={serviceToDelete.type}
+							serviceId={serviceToDelete.id}
+							checked={deleteRecords}
+							onCheckedChange={setDeleteRecords}
+						/>
+					)}
 					<DialogFooter>
 						<Button variant="outline" onClick={closeServiceDeleteDialog}>
 							Cancel
@@ -1854,7 +1911,11 @@ const EnvironmentPage = (
 							variant="destructive"
 							onClick={() => {
 								if (serviceToDelete) {
-									handleServiceDelete(serviceToDelete, deleteVolumes);
+									handleServiceDelete(
+										serviceToDelete,
+										deleteVolumes,
+										deleteRecords,
+									);
 								}
 							}}
 						>

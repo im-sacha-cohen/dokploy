@@ -704,10 +704,16 @@ export const registerPlatformTools = ({
 				),
 			ip: z.ipv4().optional().describe("Defaults to the server's main IPv4"),
 			proxied: z.boolean().default(false).describe("Cloudflare proxy"),
+			target: z
+				.enum(["ip", "tunnel"])
+				.default("ip")
+				.describe(
+					"ip: an A record to the server. tunnel: a route in the server's Cloudflare Tunnel and its CNAME (Cloudflare only; see `tunnel` in dokploy_suggest_subdomain). Through a tunnel, Cloudflare serves HTTPS and the route stays HTTP.",
+				),
 		})
 		.optional()
 		.describe(
-			"Also create the A record at a DNS provider from Settings › DNS (see dokploy_suggest_subdomain). Never overwrites an existing record.",
+			"Also create the DNS record at a DNS provider from Settings › DNS (see dokploy_suggest_subdomain), or the Cloudflare Tunnel route. Never overwrites an existing record.",
 		);
 
 	tool(
@@ -716,7 +722,7 @@ export const registerPlatformTools = ({
 		{
 			title: "Suggest subdomain",
 			description:
-				"Lists the DNS providers connected in Settings › DNS and their zones, suggests a free subdomain for a service, and checks a name you propose. Creates nothing.",
+				"Lists the DNS providers connected in Settings › DNS and their zones, suggests a free subdomain for a service, checks a name you propose, and tells whether the server runs a Cloudflare Tunnel Dokploy can add routes to. Creates nothing.",
 			input: z.object({
 				serviceType: z.enum(["application", "compose"]),
 				serviceId: ID,
@@ -758,6 +764,7 @@ export const registerPlatformTools = ({
 				zoneId: zone,
 				serverIps: context.serverIps,
 				canCreateRecords: context.canCreateRecords,
+				tunnel: context.tunnel ?? null,
 				...(check ?? {}),
 			});
 		},
@@ -769,7 +776,7 @@ export const registerPlatformTools = ({
 		{
 			title: "Create domain",
 			description:
-				"Routes a host name to an application or a service of a compose stack, through Traefik. With `dns`, also creates the DNS record (then `host` may be omitted).",
+				'Routes a host name to an application or a service of a compose stack, through Traefik. With `dns`, also creates the DNS record, or with `dns.target: "tunnel"` a Cloudflare Tunnel route (then `host` may be omitted).',
 			input: z.object({
 				serviceType: z.enum(["application", "compose"]),
 				serviceId: ID,
@@ -836,26 +843,36 @@ export const registerPlatformTools = ({
 					throw new ToolError("No free subdomain found; pass `dns.name`.");
 				name = check.suggestion.fqdn;
 			}
-			const ip = dns.ip ?? context.serverIps[0];
-			if (!ip) throw new ToolError("No IPv4 address found for this server.");
+			const viaTunnel = dns.target === "tunnel";
+			if (viaTunnel && (context.tunnel as Row | null)?.status !== "found") {
+				throw new ToolError(
+					'No Cloudflare Tunnel that Dokploy can manage runs on this server (see `tunnel` in dokploy_suggest_subdomain). Use target "ip" instead.',
+				);
+			}
+			const ip = viaTunnel ? undefined : (dns.ip ?? context.serverIps[0]);
+			if (!viaTunnel && !ip)
+				throw new ToolError("No IPv4 address found for this server.");
 			const result = await api<{
 				domain: Row;
-				record: { name: string; created: boolean };
+				record: { name: string; created: boolean; viaTunnel?: boolean };
 			}>("domainDns.createDomain", {
 				...target,
 				dnsProviderId: dns.dnsProviderId,
 				zoneId: dns.zoneId,
 				name,
-				ip,
+				...(ip ? { ip } : {}),
 				proxied: dns.proxied,
+				target: dns.target,
 			});
 			return json({
 				domainId: result.domain.domainId,
 				host: result.record.name,
 				port: domain.port,
-				dnsRecord: result.record.created
-					? `A ${result.record.name} → ${ip} created`
-					: `${result.record.name} already pointed to this server (reused)`,
+				dnsRecord: viaTunnel
+					? `${result.record.name}: Cloudflare Tunnel route and CNAME ${result.record.created ? "created" : "reused"}; Cloudflare serves HTTPS, the route stays HTTP`
+					: result.record.created
+						? `A ${result.record.name} → ${ip} created`
+						: `${result.record.name} already pointed to this server (reused)`,
 				note,
 			});
 		},
@@ -1140,26 +1157,59 @@ export const registerPlatformTools = ({
 		{
 			title: "Delete service",
 			description:
-				"Deletes a service and its containers. deleteVolumes (compose) also deletes its data. Asks the user to confirm.",
+				"Deletes a service and its containers. deleteVolumes (compose) also deletes its data. deleteDnsRecords (application, compose) also deletes the DNS records and Cloudflare Tunnel routes Dokploy created for its domains, when they still point to this server. Asks the user to confirm.",
 			input: z.object({
 				...serviceInput,
 				deleteVolumes: z.boolean().default(false),
+				deleteDnsRecords: z.boolean().default(true),
 			}),
 			mutation: true,
 			destructive: true,
-			confirm: async ({ serviceType, serviceId, deleteVolumes }) => {
+			confirm: async ({
+				serviceType,
+				serviceId,
+				deleteVolumes,
+				deleteDnsRecords,
+			}) => {
 				const service = await loadService(serviceType, serviceId);
+				const records =
+					deleteDnsRecords && !isDatabase(serviceType)
+						? (
+								await api<
+									{ name: string; viaTunnel: boolean; deletable: boolean }[]
+								>("domainDns.serviceRecords", { serviceType, serviceId })
+							).filter((r) => r.deletable)
+						: [];
+				const dnsPart =
+					records.length > 0
+						? ` Its DNS records ${records
+								.map(
+									(r) => `${r.name}${r.viaTunnel ? " (and tunnel route)" : ""}`,
+								)
+								.join(", ")} will be deleted too.`
+						: "";
 				return `Permanently delete the ${serviceType} "${service.name}"${
 					deleteVolumes || isDatabase(serviceType)
 						? " and its data volumes"
 						: ""
-				}? This cannot be undone.`;
+				}?${dnsPart} This cannot be undone.`;
 			},
 		},
-		async ({ serviceType, serviceId, deleteVolumes }) => {
+		async ({ serviceType, serviceId, deleteVolumes, deleteDnsRecords }) => {
+			if (serviceType === "application" || serviceType === "compose") {
+				const result = await api<{ records: Row[] }>(
+					"domainDns.deleteService",
+					{
+						serviceType,
+						serviceId,
+						deleteRecords: deleteDnsRecords,
+						deleteVolumes,
+					},
+				);
+				return json({ deleted: serviceId, dnsRecords: result.records });
+			}
 			await api(deletePath(serviceType), {
 				[idField(serviceType)]: serviceId,
-				...(serviceType === "compose" ? { deleteVolumes } : {}),
 			});
 			return json({ deleted: serviceId });
 		},

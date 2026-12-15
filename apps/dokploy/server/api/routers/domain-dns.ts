@@ -34,6 +34,8 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createTRPCRouter, protectedProcedure } from "@/server/api/trpc";
 import { apiCreateDomain } from "@/server/db/schema";
+import { applicationRouter } from "./application";
+import { composeRouter } from "./compose";
 import { domainRouter } from "./domain";
 
 const ID = z.string().min(1).max(64);
@@ -77,6 +79,43 @@ const loadService = async (
 		environmentName: service.environment.name,
 		serverId: service.serverId,
 	};
+};
+
+/** DNS records and tunnel routes Dokploy created for a service's domains. */
+const serviceRecords = async (
+	ctx: Ctx,
+	serviceType: "application" | "compose",
+	serviceId: string,
+	serverId: string | null,
+) => {
+	const domains =
+		serviceType === "application"
+			? await findDomainsByApplicationId(serviceId)
+			: await findDomainsByComposeId(serviceId);
+	const serverIps = await getServiceServerIps(serverId);
+	const records = [];
+	for (const domain of domains) {
+		const tracked = await findTrackedRecord(domain.domainId);
+		if (!tracked) continue;
+		const info = await describeTrackedRecord(
+			ctx.session.activeOrganizationId,
+			tracked,
+			serverIps,
+		).catch((error: unknown) => ({
+			name: tracked.name,
+			providerName: null,
+			viaTunnel: !!tracked.tunnelId,
+			exists: false,
+			deletable: false,
+			reason:
+				error instanceof Error
+					? error.message
+					: "The provider could not be reached",
+		}));
+		if (!info) continue;
+		records.push({ domainId: domain.domainId, tracked, ...info });
+	}
+	return records;
 };
 
 /**
@@ -379,6 +418,111 @@ export const domainDnsRouter = createTRPCRouter({
 					})),
 				),
 			};
+		}),
+
+	/** What deleting the service can clean up at the DNS provider and in the tunnel. */
+	serviceRecords: protectedProcedure
+		.input(serviceInput)
+		.query(async ({ ctx, input }) => {
+			const service = await loadService(
+				ctx,
+				input.serviceType,
+				input.serviceId,
+				"read",
+			);
+			if (!(await hasPermission(ctx, { dnsProvider: ["read"] }))) return [];
+			const canDelete = await hasPermission(ctx, { dnsProvider: ["delete"] });
+			return (
+				await serviceRecords(
+					ctx,
+					input.serviceType,
+					input.serviceId,
+					service.serverId ?? null,
+				)
+			).map(({ tracked: _tracked, ...record }) => ({
+				...record,
+				deletable: record.deletable && canDelete,
+			}));
+		}),
+
+	/**
+	 * Deletes a service through its own procedure, then, when asked, the DNS
+	 * records and tunnel routes Dokploy created for its domains: only those
+	 * still pointing to this server or its tunnel. The records are read before
+	 * the service goes, since its domains go with it.
+	 */
+	deleteService: protectedProcedure
+		.input(
+			serviceInput.extend({
+				deleteRecords: z.boolean(),
+				deleteVolumes: z.boolean().default(false),
+			}),
+		)
+		.mutation(async ({ ctx, input }) => {
+			const service = await loadService(
+				ctx,
+				input.serviceType,
+				input.serviceId,
+				"read",
+			);
+			const records = input.deleteRecords
+				? await serviceRecords(
+						ctx,
+						input.serviceType,
+						input.serviceId,
+						service.serverId ?? null,
+					)
+				: [];
+			if (records.length > 0) {
+				await checkPermission(ctx, { dnsProvider: ["delete"] });
+			}
+
+			if (input.serviceType === "application") {
+				await applicationRouter
+					.createCaller(ctx)
+					.delete({ applicationId: input.serviceId });
+			} else {
+				await composeRouter.createCaller(ctx).delete({
+					composeId: input.serviceId,
+					deleteVolumes: input.deleteVolumes,
+				});
+			}
+
+			const results = [];
+			for (const record of records) {
+				const base = { name: record.name, viaTunnel: record.viaTunnel };
+				if (!record.deletable || !record.tracked.dnsProviderId) {
+					results.push({ ...base, removed: false, reason: record.reason });
+					continue;
+				}
+				try {
+					await deleteRecordQuietly(
+						ctx.session.activeOrganizationId,
+						record.tracked.dnsProviderId,
+						record.tracked.zoneId,
+						record.tracked.recordId,
+					);
+					const tunnel = trackedTunnel(record.tracked);
+					if (tunnel) {
+						await removeTunnelRouteQuietly(
+							ctx.session.activeOrganizationId,
+							record.tracked.dnsProviderId,
+							record.tracked.name,
+							tunnel,
+							service.serverId,
+						);
+					}
+					results.push({ ...base, removed: true, reason: null });
+				} catch (error) {
+					results.push({
+						...base,
+						removed: false,
+						reason:
+							error instanceof Error ? error.message : "Could not delete it",
+					});
+				}
+			}
+			return { deleted: true, records: results };
 		}),
 
 	deleteDomain: protectedProcedure

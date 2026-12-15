@@ -2,7 +2,7 @@
 // it storage, against the LOCAL dev instance: Git connections, GitHub source
 // without a connection ID, a named volume added before deploying, checked on
 // the Swarm service, a second mount on the same path refused, and removal
-// behind the human confirmation.
+// behind the human confirmation, then the service deleted through MCP.
 // Usage (in the devbox, which has the Docker CLI), with the MCP URL the
 // server is configured with:
 //   DOKPLOY_MCP_URL=http://127.0.0.1:3000/mcp node dev/mcp/source-e2e.mjs
@@ -204,6 +204,36 @@ try {
 	);
 	const after = data(await tool("dokploy_list_mounts", appRef)).mounts ?? [];
 	check("no mount left", after.length === 0, JSON.stringify(after));
+
+	// Deleting the service goes through domainDns.deleteService (no DNS
+	// provider here: nothing to clean up, the service still goes).
+	const askDelete = await tool("dokploy_delete_service", appRef, {}, ELICIT);
+	const deletePending = result(askDelete);
+	check(
+		"dokploy_delete_service asks for confirmation",
+		deletePending.resultType === "input_required",
+		JSON.stringify(deletePending).slice(0, 200),
+	);
+	const deleted = await tool(
+		"dokploy_delete_service",
+		appRef,
+		{
+			inputResponses: {
+				confirm: { action: "accept", content: { confirm: true } },
+			},
+			requestState: deletePending.requestState,
+		},
+		ELICIT,
+	);
+	check(
+		"the service is deleted, with no DNS record to clean up",
+		data(deleted).deleted === app.serviceId &&
+			Array.isArray(data(deleted).dnsRecords) &&
+			data(deleted).dnsRecords.length === 0,
+		text(deleted),
+	);
+	const gone = await tool("dokploy_get_service", appRef);
+	check("it is gone", isError(gone), text(gone).slice(0, 120));
 } finally {
 	for (const fn of cleanup) await fn().catch(() => {});
 	await call("/api/mcp.updateSettings", {
